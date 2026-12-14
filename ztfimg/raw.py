@@ -357,6 +357,7 @@ class RawQuadrant(Quadrant):
         reorder=True,
         overscan_prop={},
         pocket_prop={},
+        timings=None,
         **kwargs,
     ):
         """get the image data.
@@ -399,11 +400,20 @@ class RawQuadrant(Quadrant):
             kwargs going to get_overscan()
             - > e.g. userange=[10,20], stackstat="nanmedian", modeldegree=5,
 
+        timings: dict, None -optional-
+            If given, filled in place with the time spent in each step:
+            ``{step: [wall, cpu]}`` in seconds, steps being "access",
+            "overscan", "nonlinearity" and "pocket".
+            Timings accumulate over calls (e.g. the 4 quadrants of a CCD).
+            The data are not affected (see ztfimg.utils.timing.timed).
+
         Returns
         -------
         2d-array
             numpy or dask array
         """
+        from .utils.timing import timed
+
         format_ = "raw"  # ordering format
 
         # ------------ #
@@ -411,88 +421,92 @@ class RawQuadrant(Quadrant):
         # ------------ #
 
         # rebin is made later on.
-        if not corr_pocket:
-            data_ = super().get_data(rebin=None, reorder=False, **kwargs)
+        with timed(timings, "access"):
+            if not corr_pocket:
+                data_ = super().get_data(rebin=None, reorder=False, **kwargs)
 
-        else:  # pocket effect need to overscan attached | this changes the "format".
-            data_ = self.get_data_and_overscan(stacked=True)
-            format_ = "read"  # ordering format
+            else:  # pocket effect need to overscan attached | this changes the "format".
+                data_ = self.get_data_and_overscan(stacked=True)
+                format_ = "read"  # ordering format
 
         # ------------ #
         # processing   #
         # ------------ #
         # remove overscan
         if corr_overscan:
-            os_model = self.get_overscan(**{**dict(which="model"), **overscan_prop})
-            data_ -= os_model[:, None]
+            with timed(timings, "overscan"):
+                os_model = self.get_overscan(**{**dict(which="model"), **overscan_prop})
+                data_ -= os_model[:, None]
 
         # correct non-linearity
         if corr_nl:
-            a, b = self.get_nonlinearity_corr()
-            data_ /= a * data_**2 + b * data_ + 1
+            with timed(timings, "nonlinearity"):
+                a, b = self.get_nonlinearity_corr()
+                data_ /= a * data_**2 + b * data_ + 1
 
         # Correction for the pocket effect
         # adapted to the new version of the correction scheme (see https://github.com/nregnault/ztfsensors)
         if corr_pocket:
-            from ztfsensors import pocket
+            with timed(timings, "pocket"):
+                from ztfsensors import pocket
 
-            if not corr_overscan or not corr_nl:
-                warnings.warn(
-                    "pocket effect correction is expected to happen post overscan and nl correction"
+                if not corr_overscan or not corr_nl:
+                    warnings.warn(
+                        "pocket effect correction is expected to happen post overscan and nl correction"
+                    )
+
+                # MJD and CCD/cryo temperature
+                # as of now, the pocket training uses the key HEADTEMP
+                # we should use that key
+                if self.filepath is None:
+                    raise ValueError(f"unable to load main header; self.filepath is None")
+                main_header = fits.getheader(self.filepath)
+
+                # header = self.get_header()
+                # if header is None:
+                #    raise ValueError(
+                #        f"Unable to fetch header for ccdid={self.ccdid} qid={self.qid} file={self.filename}"
+                #    )
+                try:
+                    mjd = float(main_header["OBSMJD"])
+                except KeyError:
+                    raise KeyError(
+                        f"Missing OBSMJD key in header for ccdid={self.ccdid} qid={self.qid} file={self.filename}"
+                    ) from None
+
+                try:
+                    temperature = float(main_header["HEADTEMP"])
+                except KeyError:
+                    raise KeyError(
+                        f"Missing HEADTEMP key in header for ccdid={self.ccdid} qid={self.qid} file={self.filename}"
+                    ) from None
+
+                # load the pocket correction database
+                # unless specified otherwise, the correction db is in
+                db = None
+                pocket_db_path = None
+                # if "pocket_db_path" in pocket_config:
+                #     pocket_db_path = Path(pocket_config["pocket_db_path"])
+                db = pocket.load_db(pocket_db_path)
+
+                # ... and instantiate the equilibrium function for this quadrant
+                f_eq = db.get_eq_func(
+                    ccdid=self.ccdid,
+                    qid=self.qid,
+                    mjd=mjd,
+                    ccd_temp=temperature,
+                    tabulation_grid=None,
                 )
 
-            # MJD and CCD/cryo temperature
-            # as of now, the pocket training uses the key HEADTEMP
-            # we should use that key
-            if self.filepath is None:
-                raise ValueError(f"unable to load main header; self.filepath is None")
-            main_header = fits.getheader(self.filepath)
+                # make sure this in "read" format as requested by PocketModel
+                # _reorder_data will do nothing if in_ == out_
+                data_ = self._reorder_data(data_, in_=format_, out_="read")
+                format_ = "read"
+                n_overscan = self.overscan.shape[1]  # overscan pixels
 
-            # header = self.get_header()
-            # if header is None:
-            #    raise ValueError(
-            #        f"Unable to fetch header for ccdid={self.ccdid} qid={self.qid} file={self.filename}"
-            #    )
-            try:
-                mjd = float(main_header["OBSMJD"])
-            except KeyError:
-                raise KeyError(
-                    f"Missing OBSMJD key in header for ccdid={self.ccdid} qid={self.qid} file={self.filename}"
-                ) from None
-
-            try:
-                temperature = float(main_header["HEADTEMP"])
-            except KeyError:
-                raise KeyError(
-                    f"Missing HEADTEMP key in header for ccdid={self.ccdid} qid={self.qid} file={self.filename}"
-                ) from None
-
-            # load the pocket correction database
-            # unless specified otherwise, the correction db is in
-            db = None
-            pocket_db_path = None
-            # if "pocket_db_path" in pocket_config:
-            #     pocket_db_path = Path(pocket_config["pocket_db_path"])
-            db = pocket.load_db(pocket_db_path)
-
-            # ... and instantiate the equilibrium function for this quadrant
-            f_eq = db.get_eq_func(
-                ccdid=self.ccdid,
-                qid=self.qid,
-                mjd=mjd,
-                ccd_temp=temperature,
-                tabulation_grid=None,
-            )
-
-            # make sure this in "read" format as requested by PocketModel
-            # _reorder_data will do nothing if in_ == out_
-            data_ = self._reorder_data(data_, in_=format_, out_="read")
-            format_ = "read"
-            n_overscan = self.overscan.shape[1]  # overscan pixels
-
-            # correct_pixels
-            data_and_overscan = pocket.correct_pixels(data_, f_eq)
-            data_ = data_and_overscan[:, :-n_overscan]
+                # correct_pixels
+                data_and_overscan = pocket.correct_pixels(data_, f_eq)
+                data_ = data_and_overscan[:, :-n_overscan]
 
         # ------------ #
         #  Formating   #
