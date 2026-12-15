@@ -59,3 +59,33 @@ def test_rawquadrant_get_data(kernels, qid, use_dask):
     )
     np.testing.assert_allclose(corr, expected, rtol=1e-6, atol=1e-6)
     assert not np.allclose(corr, plain)
+
+
+@pytest.mark.filterwarnings("ignore:brighter-fatter correction is expected")
+def test_rawquadrant_kernels_of_the_band(kernels, tmp_path):
+    """Without explicit kernels, get_data uses those of the quadrant's band."""
+    rng = np.random.default_rng(0)
+    i, j = np.meshgrid(np.arange(5), np.arange(5), indexing="ij")
+    i, j = i.ravel(), j.ravel()
+    table = np.rec.fromarrays(
+        [i, j] + [-1e-7 / ((i + 0.5) ** 2 + j**2 + 0.3) * (1 + 0.2 * rng.random(i.size))
+                  for _ in range(4)],
+        names="i,j,aN,aS,aE,aW",
+    )
+    np.save(tmp_path / "bf_zg.npy", table)
+    raw = star_image(RawQuadrant.SHAPE, pos=(1000.2, 2000.6), sky=0) / 6.0 + 300.0
+    overscan = np.full(RawQuadrant.SHAPE_OVERSCAN, 300.0)
+
+    def get(band):
+        header = fits.Header({"GAIN": 6.0, "AMP_ID": 1, "CCDID": 9, "FILTER": band})
+        quad = RawQuadrant.from_data(raw, header=header, overscan=overscan)
+        return quad.get_data(corr_bf=True, bf_prop={"kernel_dir": tmp_path})
+
+    expected = BFKernels.from_file(tmp_path / "bf_zg.npy")
+    header = fits.Header({"GAIN": 6.0, "AMP_ID": 1, "CCDID": 9, "FILTER": "zg"})
+    quad = RawQuadrant.from_data(raw, header=header, overscan=overscan)
+    np.testing.assert_array_equal(
+        get("zg"), quad.get_data(corr_bf=True, bf_prop={"kernels": expected})
+    )
+    with pytest.raises(FileNotFoundError):
+        get("zr")

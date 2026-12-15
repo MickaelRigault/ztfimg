@@ -410,7 +410,8 @@ class RawQuadrant(Quadrant):
 
         bf_prop: [dict] -optional-
             options of the brighter-fatter correction:
-            - kernels: ztfsensors BFKernels to use (default: get_bf_kernels(ccdid, qid))
+            - kernels: ztfsensors BFKernels to use (default: the kernels of
+              the band, get_bf_kernels(filtername, ccdid, qid))
             - kernel_dir: directory of the kernel files (default: the kernels
               bundled with ztfsensors)
             - workers: number of threads for the FFTs
@@ -526,8 +527,12 @@ class RawQuadrant(Quadrant):
                 )
             kernels = bf_prop.get("kernels")
             if kernels is None:
+                # the boundary shifts depend on the band (conversion depth)
                 kernels = get_bf_kernels(
-                    self.ccdid, self.qid, kernel_dir=bf_prop.get("kernel_dir")
+                    self.filtername,
+                    self.ccdid,
+                    self.qid,
+                    kernel_dir=bf_prop.get("kernel_dir"),
                 )
             workers = bf_prop.get("workers")
 
