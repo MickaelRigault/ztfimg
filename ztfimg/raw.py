@@ -352,11 +352,13 @@ class RawQuadrant(Quadrant):
         corr_overscan=False,
         corr_nl=False,
         corr_pocket=False,
+        corr_bf=False,
         rebin=None,
         rebin_stat="nanmean",
         reorder=True,
         overscan_prop={},
         pocket_prop={},
+        bf_prop={},
         timings=None,
         **kwargs,
     ):
@@ -376,6 +378,13 @@ class RawQuadrant(Quadrant):
 
         corr_pocket: bool
             Should data be corrected for the pocket effect ?
+
+        corr_bf: bool
+            Should data be corrected for the brighter-fatter effect ?
+            Applied last (after overscan, non-linearity and pocket, which it
+            requires), on the image in electrons (header GAIN) in the read-out
+            orientation, i.e. before any bias/flat (see
+            ztfsensors.brighterfatter).
 
         rebin: int, None
             Shall the data be rebinned by square of size `rebin` ?
@@ -400,10 +409,18 @@ class RawQuadrant(Quadrant):
             kwargs going to get_overscan()
             - > e.g. userange=[10,20], stackstat="nanmedian", modeldegree=5,
 
+        bf_prop: [dict] -optional-
+            options of the brighter-fatter correction:
+            - kernels: ztfsensors BFKernels to use (default: the kernels of
+              the band, get_bf_kernels(filtername, ccdid, qid))
+            - kernel_dir: directory of the kernel files (default: the kernels
+              bundled with ztfsensors)
+            - workers: number of threads for the FFTs
+
         timings: dict, None -optional-
             If given, filled in place with the time spent in each step:
             ``{step: [wall, cpu]}`` in seconds, steps being "access",
-            "overscan", "nonlinearity" and "pocket".
+            "overscan", "nonlinearity", "pocket" and "bf".
             Timings accumulate over calls (e.g. the 4 quadrants of a CCD).
             The data are not affected (see ztfimg.utils.timing.timed).
 
@@ -507,6 +524,47 @@ class RawQuadrant(Quadrant):
                 # correct_pixels
                 data_and_overscan = pocket.correct_pixels(data_, f_eq)
                 data_ = data_and_overscan[:, :-n_overscan]
+
+        # Brighter-fatter correction: on the charge collected in the pixels,
+        # i.e. after the read-out chain corrections (overscan, nl, pocket)
+        if corr_bf:
+            with timed(timings, "bf"):
+                from ztfsensors.brighterfatter import bf_correct_image, get_bf_kernels
+
+                if not corr_overscan or not corr_nl:
+                    warnings.warn(
+                        "brighter-fatter correction is expected to happen post overscan and nl correction"
+                    )
+                gain = float(self.gain)
+                if not np.isfinite(gain) or gain <= 0:
+                    raise ValueError(
+                        f"invalid GAIN={gain} for ccdid={self.ccdid} qid={self.qid}"
+                    )
+                kernels = bf_prop.get("kernels")
+                if kernels is None:
+                    # the boundary shifts depend on the band (conversion depth)
+                    kernels = get_bf_kernels(
+                        self.filtername,
+                        self.ccdid,
+                        self.qid,
+                        kernel_dir=bf_prop.get("kernel_dir"),
+                    )
+                workers = bf_prop.get("workers")
+
+                # kernels are in the read-out orientation: (parallel, serial)
+                data_ = self._reorder_data(data_, in_=format_, out_="read")
+                if isinstance(data_, np.ndarray):
+                    data_ = bf_correct_image(data_, kernels, gain=gain, workers=workers)
+                else:  # dask: the convolution needs the whole quadrant
+                    data_ = data_.rechunk(-1).map_blocks(
+                        bf_correct_image,
+                        kernels,
+                        gain=gain,
+                        workers=workers,
+                        dtype=data_.dtype,
+                    )
+                # back to the previous ordering (views, no copy)
+                data_ = self._reorder_data(data_, in_="read", out_=format_)
 
         # ------------ #
         #  Formating   #
@@ -877,7 +935,7 @@ class RawQuadrant(Quadrant):
 
     @property
     def gain(self):
-        """gain [adu/e-]"""
+        """gain [e-/adu] (ZTF header GAIN, ≈ 6.2)"""
         return self.get_value("GAIN", np.nan, attr_ok=False)  # avoid loop
 
     @property
